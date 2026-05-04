@@ -1,0 +1,177 @@
+version: "3.8"
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: root
+      POSTGRES_PASSWORD: pass
+    ports:
+      - "5433:5432"
+    networks:
+      - saga-temporal-network
+    volumes:
+      - ./scripts/00-init-databases.sh:/docker-entrypoint-initdb.d/00-init-databases.sh
+      - ./scripts/01-orders-schema.sql:/docker-entrypoint-initdb.d/01-orders-schema.sql
+      - ./scripts/02-inventory-schema.sql:/docker-entrypoint-initdb.d/02-inventory-schema.sql
+      - ./scripts/03-payments-schema.sql:/docker-entrypoint-initdb.d/03-payments-schema.sql
+      - ./scripts/04-seed.sql:/docker-entrypoint-initdb.d/04-seed.sql
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U root"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  temporal:
+    image: temporalio/auto-setup:1.24.2
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=root
+      - POSTGRES_PWD=pass
+      - POSTGRES_SEEDS=postgres
+    ports:
+      - "7233:7233"
+    networks:
+      - saga-temporal-network
+    healthcheck:
+      test: ["CMD", "tctl", "--address", "temporal:7233", "cluster", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    command: ["--config=/etc/otel-collector-config.yaml"]
+    volumes:
+      - ./configs/otel-collector-config.yaml:/etc/otel-collector-config.yaml
+      - ./traces_output:/traces
+    ports:
+      - "4319:4317"   # OTLP gRPC
+      - "4320:4318"   # OTLP HTTP
+      - "8890:8888"
+      - "8891:8889"
+    networks:
+      - saga-temporal-network
+    depends_on:
+      - jaeger
+
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"  # Jaeger UI
+      - "14251:14250"  # gRPC
+    networks:
+      - saga-temporal-network
+
+  orders:
+    build:
+      context: ../..
+      dockerfile: temporal/saga/services/orders/Dockerfile
+    ports:
+      - "8081:8081"
+    environment:
+      DATABASE_URL: "postgres://root:pass@postgres:5432/orders_db?sslmode=disable"
+      TEMPORAL_ADDRESS: "temporal:7233"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "otel-collector:4317"
+      SERVICE_NAME: "orders-service"
+    networks:
+      - saga-temporal-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+
+  worker:
+    build:
+      context: ../..
+      dockerfile: temporal/saga/services/worker/Dockerfile
+    environment:
+      TEMPORAL_ADDRESS: "temporal:7233"
+      ORDERS_SERVICE_URL: "http://orders:8081"
+      INVENTORY_SERVICE_URL: "http://inventory:8082"
+      PAYMENTS_SERVICE_URL: "http://payments:8083"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "otel-collector:4317"
+      SERVICE_NAME: "worker-service"
+    networks:
+      - saga-temporal-network
+    depends_on:
+      temporal:
+        condition: service_healthy
+      orders:
+        condition: service_started
+      inventory:
+        condition: service_started
+      payments:
+        condition: service_started
+      otel-collector:
+        condition: service_started
+
+  inventory:
+    build:
+      context: ../..
+      dockerfile: temporal/saga/services/inventory/Dockerfile
+    ports:
+      - "8082:8082"
+    environment:
+      DATABASE_URL: "postgres://root:pass@postgres:5432/inventory_db?sslmode=disable"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "otel-collector:4317"
+      SERVICE_NAME: "inventory-service"
+    networks:
+      - saga-temporal-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+
+  payments:
+    build:
+      context: ../..
+      dockerfile: temporal/saga/services/payments/Dockerfile
+    ports:
+      - "8083:8083"
+    environment:
+      DATABASE_URL: "postgres://root:pass@postgres:5432/payments_db?sslmode=disable"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "otel-collector:4317"
+      SERVICE_NAME: "payments-service"
+    networks:
+      - saga-temporal-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+      otel-collector:
+        condition: service_started
+
+  jaeger-exporter:
+    build:
+      context: ./jaeger-exporter
+    environment:
+      JAEGER_QUERY_URL: "http://jaeger:16686"
+      SERVICES: "orders-service,inventory-service,payments-service"
+      OUTPUT_FILE: "/output/all_traces_otlp.json"
+    volumes:
+      - ./traces_output:/output
+    networks:
+      - saga-temporal-network
+    depends_on:
+      - jaeger
+    profiles:
+      - export
+
+volumes:
+  postgres-data:
+
+networks:
+  saga-temporal-network:
+    driver: bridge
